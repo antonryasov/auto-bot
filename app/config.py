@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 BOT_TOKEN = (os.environ.get('BOT_TOKEN') or '').strip()
 
@@ -21,6 +22,23 @@ MODEL_CHOICES = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'
 # gpt-oss — «думающие» модели: рассуждения съедают лимит ответа, поэтому просим
 # минимальные. Пустое значение — параметр не отправляем.
 GROQ_REASONING = (os.environ.get('GROQ_REASONING') or 'low').strip()
+
+
+def webhook_secret() -> str:
+    """Секрет вебхука в том виде, который примет Telegram.
+
+    Telegram разрешает в secret_token только A-Z, a-z, 0-9, «_» и «-». Render при
+    автогенерации может выдать значение с «+», «/» или «=» — тогда setWebhook падает
+    с 400 и бот остаётся без вебхука. Поэтому чистим значение сами и используем
+    ровно его и при установке, и при проверке входящих запросов.
+    """
+    raw = WEBHOOK_SECRET or ''
+    clean = re.sub(r'[^A-Za-z0-9_-]', '', raw)[:256]
+    return clean
+
+
+def secret_was_cleaned() -> bool:
+    return bool(WEBHOOK_SECRET) and webhook_secret() != WEBHOOK_SECRET
 
 
 def _ids(*names: str) -> list[int]:
@@ -51,7 +69,7 @@ DEFAULT_TO = (os.environ.get('POSTS_TO') or '22:00').strip()
 DRAFT_WAIT_MIN = int(os.environ.get('DRAFT_WAIT_MIN', '45') or 45)   # ждём решения по черновику
 TICK_SECONDS = int(os.environ.get('TICK_SECONDS', '30') or 30)
 
-BUILD = '2026-11-07 · ШТАБ · Автопостинг v1: ИИ пишет посты, опросы и квизы'
+BUILD = 'v1.2 · 2026-12-15 · Автопостинг: вебхук или опрос, диагностика, чистка секрета'
 
 
 def is_owner(user_id: int) -> bool:

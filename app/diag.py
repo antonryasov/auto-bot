@@ -15,6 +15,15 @@ from . import channel as channel_mod
 from . import config, flow, groq, schedule, store
 
 
+def server_state() -> dict:
+    """Реальное состояние связи из сервиса (без обращения к сети)."""
+    try:
+        from .server import webhook_state
+        return webhook_state()
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def esc(value) -> str:
     return html.escape(str(value if value is not None else ''))
 
@@ -41,6 +50,9 @@ async def report(bot: Bot) -> str:
     lines = ['<b>Диагностика</b>']
 
     link = await transport(bot)
+    runtime = server_state()
+    if runtime.get('mode'):
+        link['mode'] = runtime['mode']
     if link['mode'] == 'webhook':
         if link['url']:
             lines.append(f'Связь с Telegram: вебхук <code>{esc(link["url"])}</code>')
@@ -52,8 +64,13 @@ async def report(bot: Bot) -> str:
                      'на любом сервере')
     if not link['ok']:
         lines.append(f'Проверка связи: <b>ошибка</b> {esc(link["error"])}')
-    elif link['error']:
-        lines.append(f'Последняя ошибка Telegram: {esc(link["error"])}')
+    if runtime.get('set_error'):
+        lines.append(f'Вебхук не установился: {esc(runtime["set_error"])}')
+    if runtime.get('tg_error'):
+        lines.append(f'Ошибка от Telegram: {esc(runtime["tg_error"])}')
+    if runtime.get('mode') == 'polling' and runtime.get('set_error'):
+        lines.append('Работаю опросом Telegram — сообщения доходят, это нормальный '
+                     'запасной режим.')
     if link['pending']:
         lines.append(f'Ждут обработки: <b>{link["pending"]}</b> сообщений — значит Telegram '
                      'пишет, а сервис не отвечает (спит или падает)')

@@ -22,7 +22,9 @@ from aiohttp import web
 
 from . import config, flow, handlers, menu, persist, schedule, store
 
-WEBHOOK_STATE: dict = {'mode': '', 'url': '', 'pending': 0, 'error': ''}
+# реальное состояние связи, а не предположения по переменным окружения
+WEBHOOK_STATE: dict = {'mode': '', 'url': '', 'pending': 0,
+                       'set_error': '', 'tg_error': '', 'secret': ''}
 
 log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO,
@@ -35,8 +37,52 @@ def mode() -> str:
 
 
 def webhook_state() -> dict:
-    return dict(WEBHOOK_STATE, mode=mode(), public_url=config.PUBLIC_URL,
-                secret=bool(config.WEBHOOK_SECRET))
+    state = dict(WEBHOOK_STATE)
+    state['mode'] = WEBHOOK_STATE.get('mode') or mode()
+    state['public_url'] = config.PUBLIC_URL
+    return state
+
+
+async def set_transport(bot: Bot, app: web.Application) -> str:
+    """Настроить связь с Telegram: вебхук, при неудаче — опрос. Возвращает режим."""
+    if mode() == 'polling':
+        log.info('публичный адрес не задан — работаю опросом Telegram (вебхук не нужен)')
+        with contextlib.suppress(Exception):
+            await bot.delete_webhook(drop_pending_updates=False)
+        WEBHOOK_STATE['mode'] = 'polling'
+        return 'polling'
+
+    url = config.PUBLIC_URL + '/webhook'
+    secret = config.webhook_secret()
+    if config.secret_was_cleaned():
+        log.warning('WEBHOOK_SECRET содержал символы, которые Telegram не принимает — '
+                    'использую очищенное значение')
+    attempts = []
+    if secret:
+        attempts.append(('с секретом', {'secret_token': secret}))
+    attempts.append(('без секрета', {}))
+
+    for label, extra in attempts:
+        kwargs = {'drop_pending_updates': True,
+                  'allowed_updates': ['message', 'callback_query'], **extra}
+        try:
+            await bot.set_webhook(url, **kwargs)
+            WEBHOOK_STATE.update({'mode': 'webhook', 'url': url, 'set_error': '',
+                                  'secret': 'да' if secret else 'нет'})
+            log.info('вебхук установлен (%s): %s', label, url)
+            return 'webhook'
+        except Exception as e:  # noqa: BLE001
+            reason = str(e)[:200]
+            WEBHOOK_STATE['set_error'] = f'{label}: {reason}'
+            log.error('вебхук НЕ установлен (%s, %s): %s', label, url, reason)
+
+    log.warning('перехожу на опрос Telegram — сообщения будут доходить и так')
+    with contextlib.suppress(Exception):
+        await bot.delete_webhook(drop_pending_updates=False)
+    WEBHOOK_STATE['mode'] = 'polling'
+    WEBHOOK_STATE.setdefault('secret', 'нет')
+    app['poller'] = asyncio.create_task(poller(bot, app['dp'], app['poll_state']))
+    return 'polling'
 
 
 async def poll_once(bot: Bot, dp: Dispatcher, offset: int = 0) -> int:
@@ -63,19 +109,19 @@ async def poller(bot: Bot, dp: Dispatcher, state: dict) -> None:
             raise
         except Exception as e:  # noqa: BLE001
             log.warning('поллинг: %s', e)
-            WEBHOOK_STATE['error'] = f'{type(e).__name__}: {str(e)[:120]}'
+            WEBHOOK_STATE['tg_error'] = f'опрос: {type(e).__name__}: {str(e)[:120]}'
             await asyncio.sleep(5)
 
 
 async def refresh_webhook(bot: Bot) -> dict:
-    """Спросить у Telegram, как он видит вебхук — это и есть главная диагностика."""
+    """Спросить у Telegram, как он видит вебхук. Ошибку установки не затираем."""
     try:
         info = await bot.get_webhook_info()
         WEBHOOK_STATE.update({'url': getattr(info, 'url', '') or '',
                               'pending': int(getattr(info, 'pending_update_count', 0) or 0),
-                              'error': (getattr(info, 'last_error_message', '') or '')[:200]})
+                              'tg_error': (getattr(info, 'last_error_message', '') or '')[:200]})
     except Exception as e:  # noqa: BLE001
-        WEBHOOK_STATE['error'] = f'{type(e).__name__}: {str(e)[:120]}'
+        WEBHOOK_STATE['tg_error'] = f'{type(e).__name__}: {str(e)[:120]}'
     return webhook_state()
 
 
@@ -99,9 +145,11 @@ async def index(request: web.Request) -> web.Response:
             f'<p>Опубликовано: сегодня {stats["published_today"]} · '
             f'всего {stats["published_all"]}</p>'
             f'<p>Связь с Telegram: {mode()}'
-            + (f' · вебхук {html.escape(WEBHOOK_STATE["url"] or "не установлен")}'
-               if mode() == 'webhook' else ' · опрос Telegram (вебхук не нужен)') + '</p>'
-            f'<p>Ошибка связи: {html.escape(WEBHOOK_STATE["error"] or "нет")}</p>')
+            + f' · {html.escape(webhook_state()["mode"])}'
+            + (f' · вебхук {html.escape(WEBHOOK_STATE["url"])}'
+               if WEBHOOK_STATE['url'] else '') + '</p>'
+            f'<p>Ошибка установки: {html.escape(WEBHOOK_STATE["set_error"] or "нет")}</p>'
+            f'<p>Ошибка Telegram: {html.escape(WEBHOOK_STATE["tg_error"] or "нет")}</p>')
     return web.Response(text=body, content_type='text/html')
 
 
@@ -136,8 +184,7 @@ async def cron(request: web.Request) -> web.Response:
 
 
 async def webhook(request: web.Request) -> web.Response:
-    chat_id = request.match_info.get('chat_id') if 'chat_id' in request.match_info else None
-    secret = config.WEBHOOK_SECRET
+    secret = config.webhook_secret()
     if secret and request.headers.get('X-Telegram-Bot-Api-Secret-Token') != secret:
         return web.json_response({'ok': False}, status=403)
     bot: Bot = request.app['bot']
@@ -146,6 +193,49 @@ async def webhook(request: web.Request) -> web.Response:
     with contextlib.suppress(Exception):
         await dp.feed_update(bot, Update.model_validate(data, context={'bot': bot}))
     return web.json_response({'ok': True})
+
+
+async def heal_once(bot: Bot, app: web.Application) -> bool:
+    """Повторная попытка поставить вебхук, если работает опрос.
+
+    Нужна, когда причина сбоя была временной: неверный секрет, перезапуск Render,
+    моргнувшая сеть. Раз в 10 минут пробуем снова — и возвращаемся на вебхук.
+    """
+    if WEBHOOK_STATE.get('mode') != 'polling' or not config.PUBLIC_URL:
+        return False
+    url = config.PUBLIC_URL + '/webhook'
+    secret = config.webhook_secret()
+    kwargs = {'drop_pending_updates': False,
+              'allowed_updates': ['message', 'callback_query']}
+    if secret:
+        kwargs['secret_token'] = secret
+    try:
+        await bot.set_webhook(url, **kwargs)
+    except Exception as e:  # noqa: BLE001
+        WEBHOOK_STATE['set_error'] = f'повторная попытка: {str(e)[:160]}'
+        return False
+    app['poll_state']['stop'] = True
+    if app.get('poller'):
+        with contextlib.suppress(Exception):
+            app['poller'].cancel()
+    if app.get('healer'):
+        with contextlib.suppress(Exception):
+            app['healer'].cancel()
+        app['poller'] = None
+    WEBHOOK_STATE.update({'mode': 'webhook', 'url': url, 'set_error': ''})
+    log.info('вебхук установлен повторной попыткой — опрос остановлен')
+    return True
+
+
+async def healer(bot: Bot, app: web.Application) -> None:
+    while True:
+        await asyncio.sleep(600)
+        try:
+            await heal_once(bot, app)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning('повторная установка вебхука: %s', e)
 
 
 async def ticker(bot: Bot) -> None:
@@ -178,24 +268,8 @@ async def on_startup(app: web.Application) -> None:
     app['ticker'] = asyncio.create_task(ticker(bot))
     app['poller'] = None
     app['poll_state'] = {'stop': False}
-    if mode() == 'webhook':
-        url = config.PUBLIC_URL + '/webhook'
-        try:
-            kwargs = {'drop_pending_updates': True,
-                      'allowed_updates': ['message', 'callback_query']}
-            if config.WEBHOOK_SECRET:
-                kwargs['secret_token'] = config.WEBHOOK_SECRET
-            await bot.set_webhook(url, **kwargs)
-            log.info('вебхук установлен: %s', url)
-        except Exception as e:  # noqa: BLE001
-            log.error('вебхук НЕ установлен (%s): %s — перехожу на опрос Telegram', url, e)
-            WEBHOOK_STATE['error'] = f'вебхук не установлен: {str(e)[:150]}'
-            app['poller'] = asyncio.create_task(poller(bot, app['dp'], app['poll_state']))
-    else:
-        log.info('публичный адрес не задан — работаю опросом Telegram (вебхук не нужен)')
-        with contextlib.suppress(Exception):
-            await bot.delete_webhook(drop_pending_updates=False)
-        app['poller'] = asyncio.create_task(poller(bot, app['dp'], app['poll_state']))
+    app['healer'] = asyncio.create_task(healer(bot, app))
+    await set_transport(bot, app)
     await refresh_webhook(bot)
 
 
@@ -206,6 +280,9 @@ async def on_cleanup(app: web.Application) -> None:
     if app.get('poller'):
         with contextlib.suppress(Exception):
             app['poller'].cancel()
+    if app.get('healer'):
+        with contextlib.suppress(Exception):
+            app['healer'].cancel()
     with contextlib.suppress(Exception):
         await persist.push('остановка', force=True)
     with contextlib.suppress(Exception):

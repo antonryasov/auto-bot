@@ -72,6 +72,11 @@ async def main() -> int:
         check('в режиме опроса старый вебхук снят',
               'DeleteWebhook' in session.names(), str(session.names())[:200])
         check('/health показывает ключ Groq', data['groq']['key'] is True, str(data['groq']))
+        check('/health различает ошибку установки и ошибку Telegram',
+              'set_error' in data['transport'] and 'tg_error' in data['transport'],
+              str(data['transport']))
+        check('/health называет версию сборки с номером', data['build'].startswith('v'),
+              data['build'])
 
         resp = await client.get('/cron', params={'key': 'не тот'})
         check('/cron без ключа отклонён', resp.status == 403, str(resp.status))

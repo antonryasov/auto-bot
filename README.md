@@ -99,13 +99,15 @@
 
 Бот умеет работать двумя способами: вебхук (если известен публичный адрес) и опрос
 Telegram (автоматический запасной вариант) — второй работает на любом хостинге.
+Если вебхук не установился, бот переходит на опрос и раз в 10 минут пробует вебхук снова;
+причина сбоя видна в `/health` → `transport.set_error`.
 
 ## Проверки
 
 ```bash
 pip install -r requirements.txt
-PYTHONPATH=. BOT_TOKEN=42:TEST python3 tests/test_core.py     # 174 проверки
-PYTHONPATH=. BOT_TOKEN=42:TEST python3 tests/test_server.py   # 21 проверка
+PYTHONPATH=. BOT_TOKEN=42:TEST python3 tests/test_core.py     # 182 проверки
+PYTHONPATH=. BOT_TOKEN=42:TEST python3 tests/test_server.py   # 23 проверки
 ```
 
 Тесты идут без сети и без ключей: Telegram и Groq подменены заглушками. Проверяются

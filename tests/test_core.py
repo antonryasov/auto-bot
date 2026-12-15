@@ -512,12 +512,13 @@ async def main() -> int:
     sample_id = int(store.get('sample_id') or 0)
     check('пример сохранён как sample', store.post(sample_id)['status'] == 'sample',
           str(store.post(sample_id))[:120])
-    first_text = store.post(sample_id)['body']
+    first_text = flow.render(store.post(sample_id))   # для опроса body пустой — сравниваем превью
     session.clear()
     await feed(callback_update('p:test:again'))
     second_id = int(store.get('sample_id') or 0)
     check('кнопка «Ещё вариант» делает новый пост', second_id != sample_id)
-    check('варианты различаются', store.post(second_id)['body'] != first_text)
+    check('варианты различаются', flow.render(store.post(second_id)) != first_text,
+          flow.render(store.post(second_id))[:80])
 
     session.clear()
     await feed(callback_update('p:test:pub'))
@@ -624,7 +625,34 @@ async def main() -> int:
     check('без публичного адреса выбран опрос Telegram', server_mode() == 'polling')
     config.PUBLIC_URL = 'https://example.onrender.com'
     check('с публичным адресом выбран вебхук', server_mode() == 'webhook')
+    config.PUBLIC_URL = 'https://example.onrender.com'
+    server.WEBHOOK_STATE.update({'mode': 'polling', 'url': '', 'set_error': 'старая беда'})
+
+    class FakeApp(dict):
+        pass
+
+    fake_app = FakeApp(poll_state={'stop': False}, poller=None)
+    healed = await server.heal_once(bot, fake_app)
+    check('вебхук ставится повторной попыткой', healed is True, str(server.WEBHOOK_STATE))
+    check('после успеха режим снова вебхук', server.WEBHOOK_STATE['mode'] == 'webhook',
+          str(server.WEBHOOK_STATE))
+    check('после успеха старая ошибка убрана', server.WEBHOOK_STATE['set_error'] == '')
+    check('опрос при этом выключается', fake_app['poll_state']['stop'] is True)
     config.PUBLIC_URL = ''
+
+    # ═══ 18.5 секрет вебхука чистится под правила Telegram
+    config.WEBHOOK_SECRET = 'ab+cd/ef=gh_12-34'
+    check('секрет очищается до допустимых символов',
+          config.webhook_secret() == 'abcdefgh_12-34', config.webhook_secret())
+    check('видно, что секрет пришлось чистить', config.secret_was_cleaned() is True)
+    config.WEBHOOK_SECRET = 'normal_secret-1'
+    check('правильный секрет не трогаем',
+          config.webhook_secret() == 'normal_secret-1'
+          and config.secret_was_cleaned() is False, config.webhook_secret())
+    config.WEBHOOK_SECRET = 'секрет_по-русски'
+    check('секрет из русских букв превращается в пустой — вебхук без секрета',
+          config.webhook_secret() == '_-', config.webhook_secret())
+    config.WEBHOOK_SECRET = ''
 
     # ═══ 19. health-данные
     check('настройки читаются одним словарём',
