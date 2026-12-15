@@ -1,0 +1,35 @@
+# Render → New → Blueprint (или New → Web Service с теми же полями).
+services:
+  - type: web
+    name: shtab-autopost
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.server
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN          # токен от @BotFather — вписать в панели Render
+        sync: false
+      - key: ADMIN_CHAT_ID      # ваш id: бот покажет его в ответ на /start
+        sync: false
+      - key: GROQ_API_KEY       # ключ с console.groq.com/keys (gsk_...)
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: POST_CHANNEL
+        value: '@nu_takoe_ot_antona'
+      - key: TZ_OFFSET
+        value: '3'
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: CRON_SECRET
+        generateValue: true
+      - key: PYTHON_VERSION
+        value: '3.12.6'
+      # необязательно: копия настроек и постов в приватный репозиторий GitHub
+      - key: GH_BACKUP_REPO
+        sync: false
+      - key: GH_BACKUP_TOKEN
+        sync: false
