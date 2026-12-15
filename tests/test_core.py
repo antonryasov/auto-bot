@@ -37,7 +37,10 @@ async def main() -> int:
         os.remove(os.environ['BOT_DB'])
 
     from app import (ai, config, flow, groq, handlers, keyboards as kb, panel, prompts,
-                     publisher, schedule, store, texts as T)
+                     publisher, schedule, server, store, texts as T)
+
+    def server_mode() -> str:
+        return server.mode()
 
     store.DB_PATH = os.environ['BOT_DB']
     config.ADMIN_CHAT_ID = OWNER.id
@@ -594,6 +597,34 @@ async def main() -> int:
     empty = [(b.text, b.callback_data) for markup in keyboards
              for row in markup.inline_keyboard for b in row if not b.callback_data]
     check('у каждой кнопки есть действие', not empty, str(empty)[:160])
+
+
+    # ═══ 20. диагностика «почему бот молчит»
+    from app import diag
+    session.clear()
+    text = (await feed(message_update('/diag'))).texts()
+    check('/diag отвечает одной страницей', 'Диагностика' in text and 'Связь с Telegram' in text,
+          text[:200])
+    check('/diag показывает канал и права', 'Канал' in text, text[:300])
+    check('/diag показывает ключ ИИ', 'Ключ Groq' in text, text[:300])
+    check('/diag показывает ваш id', '777' in text, text[:400])
+
+    report = await diag.report(bot)
+    check('в диагностике виден вебхук', 'webhook' in report.lower() or 'вебхук' in report)
+    check('в диагностике есть ритм и следующий пост',
+          'Ритм' in report and 'Следующий пост' in report)
+
+    session.clear()
+    await feed(callback_update('p:diag'))
+    check('кнопка диагностики в панели работает', 'Диагностика' in session.texts(),
+          session.texts()[:160])
+
+    # режим связи: без публичного адреса — опрос Telegram
+    config.PUBLIC_URL = ''
+    check('без публичного адреса выбран опрос Telegram', server_mode() == 'polling')
+    config.PUBLIC_URL = 'https://example.onrender.com'
+    check('с публичным адресом выбран вебхук', server_mode() == 'webhook')
+    config.PUBLIC_URL = ''
 
     # ═══ 19. health-данные
     check('настройки читаются одним словарём',

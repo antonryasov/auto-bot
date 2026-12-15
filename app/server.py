@@ -22,9 +22,61 @@ from aiohttp import web
 
 from . import config, flow, handlers, menu, persist, schedule, store
 
+WEBHOOK_STATE: dict = {'mode': '', 'url': '', 'pending': 0, 'error': ''}
+
 log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+
+
+def mode() -> str:
+    """Вебхук — если знаем свой публичный адрес, иначе опрос Telegram (работает везде)."""
+    return 'webhook' if config.PUBLIC_URL else 'polling'
+
+
+def webhook_state() -> dict:
+    return dict(WEBHOOK_STATE, mode=mode(), public_url=config.PUBLIC_URL,
+                secret=bool(config.WEBHOOK_SECRET))
+
+
+async def poll_once(bot: Bot, dp: Dispatcher, offset: int = 0) -> int:
+    """Один заход в Telegram за обновлениями. Возвращает новый offset."""
+    updates = await bot.get_updates(offset=offset or None, timeout=25,
+                                    allowed_updates=['message', 'callback_query'])
+    for update in updates:
+        offset = max(offset, update.update_id + 1)
+        with contextlib.suppress(Exception):
+            await dp.feed_update(bot, update)
+    return offset
+
+
+async def poller(bot: Bot, dp: Dispatcher, state: dict) -> None:
+    offset = 0
+    while not state.get('stop'):
+        try:
+            before = offset
+            offset = await poll_once(bot, dp, offset)
+            # пауза обязательна: без неё цикл крутится вхолостую и не даёт работать
+            # остальным задачам (тикеру, вебхуку), да и Telegram не любит частые запросы
+            await asyncio.sleep(0.5 if offset != before else 1.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning('поллинг: %s', e)
+            WEBHOOK_STATE['error'] = f'{type(e).__name__}: {str(e)[:120]}'
+            await asyncio.sleep(5)
+
+
+async def refresh_webhook(bot: Bot) -> dict:
+    """Спросить у Telegram, как он видит вебхук — это и есть главная диагностика."""
+    try:
+        info = await bot.get_webhook_info()
+        WEBHOOK_STATE.update({'url': getattr(info, 'url', '') or '',
+                              'pending': int(getattr(info, 'pending_update_count', 0) or 0),
+                              'error': (getattr(info, 'last_error_message', '') or '')[:200]})
+    except Exception as e:  # noqa: BLE001
+        WEBHOOK_STATE['error'] = f'{type(e).__name__}: {str(e)[:120]}'
+    return webhook_state()
 
 
 def jsonable(value):
@@ -45,7 +97,11 @@ async def index(request: web.Request) -> web.Response:
             f'<p>Ритм: {html.escape(schedule.describe(settings))}</p>'
             f'<p>Следующий пост: {html.escape(flow.next_slot_text(settings))}</p>'
             f'<p>Опубликовано: сегодня {stats["published_today"]} · '
-            f'всего {stats["published_all"]}</p>')
+            f'всего {stats["published_all"]}</p>'
+            f'<p>Связь с Telegram: {mode()}'
+            + (f' · вебхук {html.escape(WEBHOOK_STATE["url"] or "не установлен")}'
+               if mode() == 'webhook' else ' · опрос Telegram (вебхук не нужен)') + '</p>'
+            f'<p>Ошибка связи: {html.escape(WEBHOOK_STATE["error"] or "нет")}</p>')
     return web.Response(text=body, content_type='text/html')
 
 
@@ -62,6 +118,9 @@ async def health(request: web.Request) -> web.Response:
                      'days': settings['days'], 'model': settings['model'] or config.GROQ_MODEL,
                      'rubrics': settings['rubrics'], 'temperature': settings['temperature']},
         'stats': store.stats(), 'memory': persist.status(),
+        'transport': webhook_state(),
+        'groq': {'key': bool(config.GROQ_API_KEY),
+                 'model': settings['model'] or config.GROQ_MODEL},
     })
 
 
@@ -117,19 +176,36 @@ async def on_startup(app: web.Application) -> None:
     with contextlib.suppress(Exception):
         await menu.install(bot, config.ADMIN_CHAT_ID)
     app['ticker'] = asyncio.create_task(ticker(bot))
-    if config.PUBLIC_URL:
-        with contextlib.suppress(Exception):
+    app['poller'] = None
+    app['poll_state'] = {'stop': False}
+    if mode() == 'webhook':
+        url = config.PUBLIC_URL + '/webhook'
+        try:
             kwargs = {'drop_pending_updates': True,
                       'allowed_updates': ['message', 'callback_query']}
             if config.WEBHOOK_SECRET:
                 kwargs['secret_token'] = config.WEBHOOK_SECRET
-            await bot.set_webhook(config.PUBLIC_URL + '/webhook', **kwargs)
-            log.info('вебхук: %s/webhook', config.PUBLIC_URL)
+            await bot.set_webhook(url, **kwargs)
+            log.info('вебхук установлен: %s', url)
+        except Exception as e:  # noqa: BLE001
+            log.error('вебхук НЕ установлен (%s): %s — перехожу на опрос Telegram', url, e)
+            WEBHOOK_STATE['error'] = f'вебхук не установлен: {str(e)[:150]}'
+            app['poller'] = asyncio.create_task(poller(bot, app['dp'], app['poll_state']))
+    else:
+        log.info('публичный адрес не задан — работаю опросом Telegram (вебхук не нужен)')
+        with contextlib.suppress(Exception):
+            await bot.delete_webhook(drop_pending_updates=False)
+        app['poller'] = asyncio.create_task(poller(bot, app['dp'], app['poll_state']))
+    await refresh_webhook(bot)
 
 
 async def on_cleanup(app: web.Application) -> None:
+    app['poll_state']['stop'] = True
     with contextlib.suppress(Exception):
         app['ticker'].cancel()
+    if app.get('poller'):
+        with contextlib.suppress(Exception):
+            app['poller'].cancel()
     with contextlib.suppress(Exception):
         await persist.push('остановка', force=True)
     with contextlib.suppress(Exception):

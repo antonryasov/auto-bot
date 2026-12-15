@@ -23,7 +23,7 @@ def main(settings: Dict, rubrics_count: int = 0, paused: bool = False,
           _btn('✍️ Черновики: вкл' if approve else '✍️ Черновики: выкл', 'p:toggle:approve'))
     b.row(_btn('🧪 Пример поста', 'p:test'), _btn('📊 Итоги', 'p:stats'))
     b.row(_btn('🗂 Последние посты', 'p:recent'))
-    b.row(_btn('❓ Как это работает', 'p:help'))
+    b.row(_btn('🩺 Диагностика', 'p:diag'), _btn('❓ Как это работает', 'p:help'))
     return b.as_markup()
 
 

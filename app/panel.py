@@ -17,6 +17,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from . import channel as channel_mod
+from . import diag
 from . import config, flow, groq, keyboards as kb, presets, prompts, schedule, store
 from . import texts as T
 
@@ -265,6 +266,15 @@ async def cb_recent(call: CallbackQuery) -> None:
     text, markup = recent_screen()
     await _edit(call, text, markup)
     await call.answer()
+
+
+@router.callback_query(F.data == 'p:diag')
+async def cb_diag(call: CallbackQuery, bot: Bot) -> None:
+    if not is_owner(call.from_user.id):
+        await _deny(call)
+        return
+    await call.answer('Проверяю связь…')
+    await _edit(call, await diag.report(bot), kb.back())
 
 
 @router.callback_query(F.data == 'p:help')

@@ -13,7 +13,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import FSInputFile, Message
 
-from . import config, flow, groq, panel, schedule, store
+from . import config, diag, flow, groq, panel, schedule, store
 from . import texts as T
 
 log = logging.getLogger(__name__)
@@ -41,7 +41,18 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     text, markup = panel.home_screen()
     if not settings.get('channel') and not settings.get('topic'):
         text = T.HELLO + '\n\n' + text
+    hint = await diag.quick_hint(message.bot)
+    if hint:
+        text = hint + '\n\n' + text
     await message.answer(text, disable_web_page_preview=True, reply_markup=markup)
+
+
+@router.message(Command('diag'))
+async def cmd_diag(message: Message, bot: Bot) -> None:
+    """Почему бот молчит: связь, ключ, канал, последние сбои — одной страницей."""
+    if not is_owner(message.from_user.id):
+        return
+    await message.answer(await diag.report(bot))
 
 
 @router.message(Command('help'))

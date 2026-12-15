@@ -39,6 +39,7 @@ async def main() -> int:
 
     groq.chat = fake_chat
     groq.has_key = lambda: True
+    config.GROQ_API_KEY = 'gsk_test_key_only_for_tests'
 
     app = server.build_app()
     config.ADMIN_CHAT_ID = OWNER_ID
@@ -65,6 +66,12 @@ async def main() -> int:
         check('/health показывает модель ИИ', 'model' in data['settings'], str(data)[:200])
         check('/health показывает статистику', 'published_all' in data['stats'])
         check('/health знает про режим черновиков', data.get('approve') is False)
+
+        check('без публичного адреса сервис работает опросом, а не вебхуком',
+              data['transport']['mode'] == 'polling', str(data['transport'])[:160])
+        check('в режиме опроса старый вебхук снят',
+              'DeleteWebhook' in session.names(), str(session.names())[:200])
+        check('/health показывает ключ Groq', data['groq']['key'] is True, str(data['groq']))
 
         resp = await client.get('/cron', params={'key': 'не тот'})
         check('/cron без ключа отклонён', resp.status == 403, str(resp.status))

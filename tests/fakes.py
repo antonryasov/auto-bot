@@ -85,6 +85,15 @@ class FakeSession(BaseSession):
             member.status = 'administrator' if self.admin_rights else 'member'
             member.can_post_messages = bool(self.admin_rights)
             return member
+        if name == 'GetWebhookInfo':
+            class Info:
+                url = 'https://example.onrender.com/webhook'
+                pending_update_count = 0
+                last_error_message = ''
+                last_error_date = None
+            return Info()
+        if name == 'GetUpdates':
+            return []
         if name == 'SetMyCommands' or name == 'SetWebhook' or name.startswith('SetMy') \
                 or name == 'DeleteWebhook':
             return True
