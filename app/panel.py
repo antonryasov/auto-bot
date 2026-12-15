@@ -18,7 +18,8 @@ from aiogram.types import CallbackQuery, Message
 
 from . import channel as channel_mod
 from . import diag
-from . import config, flow, groq, keyboards as kb, presets, prompts, schedule, store
+from . import access, config, flow, groq, keyboards as kb, presets, prompts, schedule, store
+from . import payflow
 from . import texts as T
 
 log = logging.getLogger(__name__)
@@ -91,6 +92,11 @@ def home_screen() -> Tuple[str, object]:
         next_at=flow.next_slot_text(settings),
         today=stats['published_today'], week=stats['published_week'],
         total=stats['published_all'], tokens=stats['tokens'])
+    sub = access.subscription(store._u())
+    if not sub['owner']:
+        text += ('\nПодписка: ' + ('активна до '
+                 + access.until_text(sub['until'], config.TZ_OFFSET)
+                 if sub['active'] else 'не активна — продлите в /sub'))
     markup = kb.main(settings, rubrics_count=len(settings.get('rubrics') or []),
                      paused=settings['paused'], approve=settings['approve'])
     return text, markup
@@ -143,25 +149,25 @@ async def _edit(call: CallbackQuery, text: str, markup=None) -> None:
         await call.message.answer(text, disable_web_page_preview=True, reply_markup=markup)
 
 
-async def _deny(call: CallbackQuery) -> None:
-    await call.answer('Это личный бот владельца', show_alert=True)
+def allowed(user_id: int) -> bool:
+    """Панель доступна владельцу и всем, у кого активна подписка."""
+    return is_owner(user_id) or access.can_publish(user_id)
 
 
-def _guard(handler):
-    async def wrapper(call: CallbackQuery, *args, **kwargs):
-        if not is_owner(call.from_user.id):
-            await _deny(call)
-            return
-        return await handler(call, *args, **kwargs)
-    wrapper.__name__ = handler.__name__
-    return wrapper
+async def _deny(target) -> None:
+    """Вместо панели показать экран подписки — без ругани и тупиков."""
+    if isinstance(target, CallbackQuery):
+        await target.answer('Нужна подписка', show_alert=False)
+        await payflow.show_subscribe(target, 'Чтобы открыть панель, оформите подписку.')
+        return
+    await target.answer('Панель открывается после оплаты подписки. Нажмите /sub.')
 
 
 # ─── главные экраны
 
 @router.callback_query(F.data == 'p:home')
 async def cb_home(call: CallbackQuery, state: FSMContext) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     await state.clear()
@@ -172,7 +178,7 @@ async def cb_home(call: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data == 'p:what')
 async def cb_what(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     settings = store.settings()
@@ -187,7 +193,7 @@ async def cb_what(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data == 'p:how')
 async def cb_how(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     settings = store.settings()
@@ -201,7 +207,7 @@ async def cb_how(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data == 'p:when')
 async def cb_when(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     settings = store.settings()
@@ -216,7 +222,7 @@ async def cb_when(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data == 'p:rubrics')
 async def cb_rubrics(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     settings = store.settings()
@@ -229,7 +235,7 @@ async def cb_rubrics(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data == 'p:ai')
 async def cb_ai(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     text, markup = ai_screen()
@@ -239,7 +245,7 @@ async def cb_ai(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data == 'p:stats')
 async def cb_stats(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     await _edit(call, stats_screen() + '\n\n' + _log_tail_text(), kb.back())
@@ -260,7 +266,7 @@ def _log_tail_text() -> str:
 
 @router.callback_query(F.data == 'p:recent')
 async def cb_recent(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     text, markup = recent_screen()
@@ -270,7 +276,7 @@ async def cb_recent(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data == 'p:diag')
 async def cb_diag(call: CallbackQuery, bot: Bot) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     await call.answer('Проверяю связь…')
@@ -279,7 +285,7 @@ async def cb_diag(call: CallbackQuery, bot: Bot) -> None:
 
 @router.callback_query(F.data == 'p:help')
 async def cb_help(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     await _edit(call, T.HELP, kb.back())
@@ -288,7 +294,7 @@ async def cb_help(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data == 'p:channel')
 async def cb_channel(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     settings = store.settings()
@@ -302,7 +308,7 @@ async def cb_channel(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith('p:toggle:'))
 async def cb_toggle(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     key = call.data.split(':', 2)[2]
@@ -327,7 +333,7 @@ async def cb_toggle(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith('p:day:'))
 async def cb_day(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     day = int(call.data.split(':')[2])
@@ -350,7 +356,7 @@ async def cb_day(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith('p:rub:'))
 async def cb_rubric(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     key = call.data.split(':')[2]
@@ -379,7 +385,7 @@ async def cb_rubric(call: CallbackQuery) -> None:
 @router.callback_query(F.data.in_({'p:tone', 'p:length', 'p:emoji', 'p:perday',
                                    'p:window', 'p:interval', 'p:days'}))
 async def cb_presets(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     settings = store.settings()
@@ -412,7 +418,7 @@ async def cb_presets(call: CallbackQuery) -> None:
                        | F.data.startswith('p:emoji|'))
 async def cb_preset_value(call: CallbackQuery) -> None:
     """Короткий код пресета из кнопки: p:tone|expert → значение и сохранение."""
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     group, _, code = call.data[2:].partition('|')
@@ -436,7 +442,7 @@ async def cb_preset_value(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith('p:set:'))
 async def cb_set(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     payload = call.data.split(':', 2)[2]
@@ -514,7 +520,7 @@ def apply_value(key: str, value: str) -> Tuple[bool, str]:
 
 @router.callback_query(F.data.startswith('p:field:'))
 async def cb_field(call: CallbackQuery, state: FSMContext) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     key = call.data.split(':')[2]
@@ -531,7 +537,8 @@ async def cb_field(call: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(Edit.waiting)
 async def field_input(message: Message, state: FSMContext, bot: Bot) -> None:
-    if not is_owner(message.from_user.id):
+    if not allowed(message.from_user.id):
+        await _deny(message)
         return
     data = await state.get_data()
     key = data.get('field') or ''
@@ -598,7 +605,7 @@ async def apply_input(key: str, raw: str, bot: Bot) -> Tuple[bool, str]:
 
 @router.callback_query(F.data == 'p:check_key')
 async def cb_check_key(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     await call.answer('Проверяю ключ…')
@@ -614,7 +621,7 @@ async def cb_check_key(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data == 'p:check_channel')
 async def cb_check_channel(call: CallbackQuery, bot: Bot) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     settings = store.settings()
@@ -630,7 +637,7 @@ async def cb_check_channel(call: CallbackQuery, bot: Bot) -> None:
 
 @router.callback_query(F.data == 'p:test')
 async def cb_test(call: CallbackQuery, bot: Bot) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     await call.answer('ИИ пишет пример…')
@@ -646,7 +653,7 @@ async def cb_test(call: CallbackQuery, bot: Bot) -> None:
 
 @router.callback_query(F.data == 'p:test:again')
 async def cb_test_again(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     await call.answer('Ещё вариант…')
@@ -661,7 +668,7 @@ async def cb_test_again(call: CallbackQuery) -> None:
 
 @router.callback_query(F.data == 'p:test:pub')
 async def cb_test_publish(call: CallbackQuery, bot: Bot) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     post = store.post(int(store.get('sample_id') or 0))
@@ -678,7 +685,7 @@ async def cb_test_publish(call: CallbackQuery, bot: Bot) -> None:
 
 @router.callback_query(F.data.startswith('p:draft:'))
 async def cb_draft(call: CallbackQuery, bot: Bot) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     parts = call.data.split(':')
@@ -720,7 +727,7 @@ async def cb_draft(call: CallbackQuery, bot: Bot) -> None:
 
 @router.callback_query(F.data.startswith('p:open:'))
 async def cb_open(call: CallbackQuery) -> None:
-    if not is_owner(call.from_user.id):
+    if not allowed(call.from_user.id):
         await _deny(call)
         return
     post = store.post(int(call.data.split(':')[2]))

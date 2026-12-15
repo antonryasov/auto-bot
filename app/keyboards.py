@@ -24,6 +24,7 @@ def main(settings: Dict, rubrics_count: int = 0, paused: bool = False,
     b.row(_btn('🧪 Пример поста', 'p:test'), _btn('📊 Итоги', 'p:stats'))
     b.row(_btn('🗂 Последние посты', 'p:recent'))
     b.row(_btn('🩺 Диагностика', 'p:diag'), _btn('❓ Как это работает', 'p:help'))
+    b.row(_btn('💳 Подписка', 's:sub'))
     return b.as_markup()
 
 
@@ -187,4 +188,96 @@ def channel() -> InlineKeyboardMarkup:
 def cancel() -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     b.row(_btn('✖️ Отмена', 'p:home'))
+    return b.as_markup()
+
+
+# ─── подписка (для внешних пользователей)
+
+def guest() -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.row(_btn('💳 Оформить подписку', 's:sub'))
+    b.row(_btn('❓ Что умеет бот', 's:about'))
+    return b.as_markup()
+
+
+def sub(active: bool = False) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    if not active:
+        b.row(_btn('⭐ Оплатить звёздами', 's:stars'))
+        b.row(_btn('🏦 Карта или СБП', 's:rub'))
+        b.row(_btn('✅ Я оплатил — прислать чек', 's:paid'))
+    else:
+        b.row(_btn('🔁 Продлить', 's:sub'))
+    b.row(_btn('🧾 Мои платежи', 's:orders'))
+    b.row(_btn('← В меню', 'p:home'))
+    return b.as_markup()
+
+
+def pay_methods() -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.row(_btn('✅ Я оплатил — прислать чек', 's:paid'))
+    b.row(_btn('← Назад', 's:sub'))
+    return b.as_markup()
+
+
+# ─── кабинет владельца
+
+def owner_main(pending: int = 0) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.row(_btn('👥 Подписчики', 'a:subs'), _btn(f'📥 Заявки · {pending}', 'a:orders'))
+    b.row(_btn('📤 Выгрузка в CSV', 'a:export'), _btn('📊 Сводка', 'a:stats'))
+    b.row(_btn('← В свой канал', 'p:home'))
+    return b.as_markup()
+
+
+def owner_subs(rows, page: int = 0, per_page: int = 6) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    chunk = rows[page * per_page:(page + 1) * per_page]
+    for row in chunk:
+        mark = '🟢' if row.get('_active') else ('🔴' if row.get('_blocked') else '⚪️')
+        name = (row.get('first_name') or str(row['uid']))[:18]
+        b.row(_btn(f'{mark} {name}', f'a:u:{row["uid"]}'))
+    nav = []
+    if page > 0:
+        nav.append(('←', f'a:subs:{page - 1}'))
+    if len(rows) > (page + 1) * per_page:
+        nav.append(('→', f'a:subs:{page + 1}'))
+    nav.append(('← Кабинет', 'a:home'))
+    b.row(*[_btn(text, data) for text, data in nav])
+    return b.as_markup()
+
+
+def owner_user(uid: int, blocked: bool = False) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.row(_btn('+30 дней', f'a:give:{uid}:30'), _btn('+90 дней', f'a:give:{uid}:90'))
+    b.row(_btn('+365 дней', f'a:give:{uid}:365'), _btn('Свой срок', f'a:days:{uid}'))
+    b.row(_btn('🔓 Разблокировать' if blocked else '🚫 Заблокировать',
+               f'a:unblock:{uid}' if blocked else f'a:block:{uid}'))
+    b.row(_btn('✉️ Написать', f'a:msg:{uid}'), _btn('🗑 Удалить', f'a:del:{uid}'))
+    b.row(_btn('← Подписчики', 'a:subs'))
+    return b.as_markup()
+
+
+def owner_order(order_id: int) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.row(_btn('✅ Одобрить · 30 дней', f'o:ok:{order_id}'))
+    b.row(_btn('✅ Одобрить · 365 дней', f'o:ok365:{order_id}'))
+    b.row(_btn('❌ Отклонить', f'o:no:{order_id}'))
+    b.row(_btn('👤 Пользователь', f'o:user:{order_id}'), _btn('← Заявки', 'a:orders'))
+    return b.as_markup()
+
+
+def owner_orders(rows) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    for row in rows[:8]:
+        b.row(_btn(f'#{row["id"]} · {row["amount"]} {row["currency"]} · {row["method"]}',
+                   f'o:open:{row["id"]}'))
+    b.row(_btn('← Кабинет', 'a:home'))
+    return b.as_markup()
+
+
+def owner_confirm_delete(uid: int) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.row(_btn('🗑 Да, удалить', f'a:delok:{uid}'))
+    b.row(_btn('← Отмена', f'a:u:{uid}'))
     return b.as_markup()

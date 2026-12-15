@@ -13,7 +13,7 @@ from typing import Dict, Optional
 
 from aiogram import Bot
 
-from . import ai, config, keyboards as kb, prompts, publisher, schedule, store
+from . import access, ai, config, keyboards as kb, prompts, publisher, schedule, store
 from . import texts as T
 
 log = logging.getLogger(__name__)
@@ -61,17 +61,18 @@ def plain(post: Dict) -> str:
 
 
 async def make_post(rubric: Optional[str] = None, extra: str = '', slot: str = '',
-                    status: str = 'draft', tries: int = 2) -> Dict:
+                    status: str = 'draft', tries: int = 2,
+                    uid: Optional[int] = None) -> Dict:
     """Сгенерировать пост и сохранить в базу. Возвращает {ok, post, error, ...}."""
-    settings = store.settings()
+    settings = store.settings(uid)
     if not settings.get('topic'):
         return {'ok': False, 'error': 'не задана тематика — панель → «Что писать» → '
                                       '«Тематика»'}
-    avoid = store.recent_texts(10)
+    avoid = store.recent_texts(10, uid)
     result = await ai.generate(settings, rubric_key=rubric, avoid=avoid, extra=extra,
                               tries=tries)
     if not result['ok']:
-        store.log('ошибка ИИ', str(result['error'])[:200])
+        store.log('ошибка ИИ', str(result['error'])[:200], uid=uid)
         return {'ok': False, 'error': str(result['error'])}
     post = result['post']
     post_id = store.create_post(kind=post['kind'], rubric=post['rubric'],
@@ -80,7 +81,7 @@ async def make_post(rubric: Optional[str] = None, extra: str = '', slot: str = '
                                 correct_option_id=post['correct_option_id'],
                                 explanation=post['explanation'], status=status,
                                 slot=slot, model=str(result['model']),
-                                tokens=int(result['tokens']))
+                                tokens=int(result['tokens']), uid=uid)
     saved = store.post(post_id) or {}
     return {'ok': True, 'post': saved, 'tokens': int(result['tokens']),
             'model': result['model']}
@@ -89,45 +90,51 @@ async def make_post(rubric: Optional[str] = None, extra: str = '', slot: str = '
 async def deliver(bot: Bot, post: Dict) -> Dict:
     """Опубликовать пост в канал и записать результат."""
     ok, message_id, reason = await publisher.publish(bot, post)
+    owner = int(post.get('uid') or 0) or None
     if ok:
         store.mark_published(int(post['id']), message_id)
         store.set_value('last_result', f'опубликован #{post["id"]} '
-                                       f'{dt.datetime.utcnow().isoformat(timespec="minutes")}')
+                                       f'{dt.datetime.utcnow().isoformat(timespec="minutes")}',
+                        uid=owner)
     else:
+        owner = int(post.get('uid') or 0) or None
         store.mark_status(int(post['id']), 'failed', reason[:120])
-        store.set_value('last_result', f'ошибка #{post["id"]}: {reason[:120]}')
-        store.log('ошибка публикации', reason[:200])
-        await notify(bot, T.PUBLISH_FAILED.format(reason=esc(reason)))
+        store.set_value('last_result', f'ошибка #{post["id"]}: {reason[:120]}', uid=owner)
+        store.log('ошибка публикации', reason[:200], uid=owner)
+        await notify(bot, T.PUBLISH_FAILED.format(reason=esc(reason)), uid=owner)
     return {'ok': ok, 'reason': reason, 'message_id': message_id}
 
 
-async def notify(bot: Bot, text: str, once_in_minutes: int = 30) -> bool:
-    """Написать владельцу, но не чаще, чем раз в N минут — иначе бот сам станет спамом."""
-    if not config.ADMIN_CHAT_ID:
+async def notify(bot: Bot, text: str, once_in_minutes: int = 30,
+                 uid: Optional[int] = None) -> bool:
+    """Написать владельцу канала, но не чаще раза в N минут — иначе бот станет спамом."""
+    target = int(uid or config.ADMIN_CHAT_ID or 0)
+    if not target:
         return False
-    last = store.get('notice_at', '')
+    last = store.get('notice_at', '', uid=target)
     if last and once_in_minutes:
         with contextlib.suppress(ValueError):
             if dt.datetime.fromisoformat(last) > dt.datetime.utcnow() - \
                     dt.timedelta(minutes=once_in_minutes):
                 return False
     with contextlib.suppress(Exception):
-        await bot.send_message(config.ADMIN_CHAT_ID, text)
-        store.set_value('notice_at', dt.datetime.utcnow().isoformat(timespec='seconds'))
+        await bot.send_message(target, text)
+        store.set_value('notice_at', dt.datetime.utcnow().isoformat(timespec='seconds'),
+                        uid=target)
         return True
     return False
 
 
 def plan_next(settings: Optional[Dict] = None, after: Optional[dt.datetime] = None,
-              jitter: int = 120) -> str:
-    settings = settings or store.settings()
+              jitter: int = 120, uid: Optional[int] = None) -> str:
+    settings = settings or store.settings(uid)
     moment = schedule.next_after(after or dt.datetime.utcnow(), settings,
                                  config.TZ_OFFSET, jitter_seconds=jitter)
     return moment.isoformat() if moment else ''
 
 
-def next_slot_text(settings: Optional[Dict] = None) -> str:
-    settings = settings or store.settings()
+def next_slot_text(settings: Optional[Dict] = None, uid: Optional[int] = None) -> str:
+    settings = settings or store.settings(uid)
     raw = str(settings.get('next_at') or '')
     try:
         moment = dt.datetime.fromisoformat(raw)
@@ -138,9 +145,9 @@ def next_slot_text(settings: Optional[Dict] = None) -> str:
     return schedule.human_time(moment, config.TZ_OFFSET)
 
 
-def ready(settings: Optional[Dict] = None) -> Dict[str, str]:
-    """Готов ли бот работать. Возвращает {ok: '1'|'', why: текст}."""
-    settings = settings or store.settings()
+def ready(settings: Optional[Dict] = None, uid: Optional[int] = None) -> Dict[str, str]:
+    """Готов ли канал работать. Возвращает {ok: '1'|'', why: текст}."""
+    settings = settings or store.settings(uid)
     if not settings.get('channel'):
         return {'ok': '', 'why': 'нет канала'}
     if not settings.get('topic'):
@@ -151,8 +158,9 @@ def ready(settings: Optional[Dict] = None) -> Dict[str, str]:
 
 
 async def draft_message(bot: Bot, post: Dict) -> None:
-    """Отправить черновик владельцу с кнопками решения."""
-    if not config.ADMIN_CHAT_ID:
+    """Отправить черновик владельцу канала с кнопками решения."""
+    target = int(post.get('uid') or config.ADMIN_CHAT_ID or 0)
+    if not target:
         return
     slot = post.get('slot') or ''
     when = ''
@@ -162,13 +170,16 @@ async def draft_message(bot: Bot, post: Dict) -> None:
     head = T.DRAFT_HEAD.format(rubric=rubric_label(post.get('rubric', '')),
                                slot=f'Слот: {when}' if when else '')
     with contextlib.suppress(Exception):
-        await bot.send_message(config.ADMIN_CHAT_ID, head + render(post),
+        await bot.send_message(target, head + render(post),
                                reply_markup=kb.draft(int(post['id'])))
 
 
-async def run_slot(bot: Bot) -> Dict:
-    """Один шаг расписания: если слот наступил — сделать и опубликовать пост."""
-    settings = store.settings()
+async def run_slot(bot: Bot, uid: Optional[int] = None) -> Dict:
+    """Один шаг расписания для одного канала: слот наступил — делаем и публикуем."""
+    uid = int(uid or config.ADMIN_CHAT_ID or 0)
+    settings = store.settings(uid)
+    if not access.can_publish(uid):
+        return {'done': False, 'why': 'подписка не активна'}
     if settings['paused']:
         return {'done': False, 'why': 'пауза'}
     gate = ready(settings)
@@ -181,46 +192,48 @@ async def run_slot(bot: Bot) -> Dict:
     except ValueError:
         next_at = None
     if not next_at:
-        store.set_value('next_at', plan_next(settings, now))
+        store.set_value('next_at', plan_next(settings, now), uid=uid)
         return {'done': False, 'why': 'расписание спланировано'}
     if now < next_at:
         return {'done': False, 'why': 'ещё не время'}
 
     slot_iso = next_at.isoformat()
-    result = await make_post(slot=slot_iso, status='draft' if settings['approve'] else 'sample')
+    result = await make_post(slot=slot_iso, status='draft' if settings['approve'] else 'sample',
+                             uid=uid)
     if not result['ok']:
-        retries = int(store.get('retry_count') or 0) + 1
+        retries = int(store.get('retry_count', '', uid) or 0) + 1
         if retries <= MAX_RETRIES:
-            store.set_value('retry_count', retries)
+            store.set_value('retry_count', retries, uid=uid)
             store.set_value('next_at',
-                            (now + dt.timedelta(minutes=RETRY_MINUTES)).isoformat())
-            store.log('повтор', f'попытка {retries}: {result["error"][:120]}')
+                            (now + dt.timedelta(minutes=RETRY_MINUTES)).isoformat(),
+                            uid=uid)
+            store.log('повтор', f'попытка {retries}: {result["error"][:120]}', uid=uid)
         else:
-            store.set_value('retry_count', 0)
-            store.set_value('next_at', plan_next(settings, now))
+            store.set_value('retry_count', 0, uid=uid)
+            store.set_value('next_at', plan_next(settings, now), uid=uid)
             await notify(bot, T.GEN_FAILED.format(reason=esc(result['error'])),
-                         once_in_minutes=0)
+                         once_in_minutes=0, uid=uid)
         return {'done': False, 'why': result['error']}
 
-    store.set_value('retry_count', 0)
+    store.set_value('retry_count', 0, uid=uid)
     post = result['post']
     if settings['approve']:
         await draft_message(bot, post)
-        store.set_value('next_at', plan_next(settings, now))
+        store.set_value('next_at', plan_next(settings, now), uid=uid)
         return {'done': True, 'mode': 'черновик', 'post': post}
 
     delivered = await deliver(bot, post)
-    store.set_value('next_at', plan_next(settings, now))
+    store.set_value('next_at', plan_next(settings, now), uid=uid)
     return {'done': bool(delivered['ok']), 'mode': 'публикация', 'post': post,
             'reason': delivered.get('reason', '')}
 
 
-async def autopublish_old_drafts(bot: Bot) -> int:
+async def autopublish_old_drafts(bot: Bot, uid: Optional[int] = None) -> int:
     """Черновик долго висит без ответа — публикуем сами, чтобы канал не встал."""
-    settings = store.settings()
+    settings = store.settings(uid)
     if not settings['approve']:
         return 0
-    draft = store.pending_draft()
+    draft = store.pending_draft(uid)
     if not draft:
         return 0
     try:
@@ -231,5 +244,5 @@ async def autopublish_old_drafts(bot: Bot) -> int:
         return 0
     delivered = await deliver(bot, draft)
     if delivered['ok']:
-        store.log('черновик опубликован без ответа', f'#{draft["id"]}')
+        store.log('черновик опубликован без ответа', f'#{draft["id"]}', uid=uid)
     return 1

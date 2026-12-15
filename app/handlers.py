@@ -13,7 +13,9 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import FSInputFile, Message
 
-from . import config, diag, flow, groq, panel, schedule, store
+from aiogram import BaseMiddleware
+
+from . import access, admin, billing, config, ctx, diag, flow, groq, panel, payflow, schedule, store
 from . import texts as T
 
 log = logging.getLogger(__name__)
@@ -29,11 +31,35 @@ def is_owner(user_id: int) -> bool:
     return config.is_owner(int(user_id))
 
 
+class ContextMiddleware(BaseMiddleware):
+    """Запомнить, кто сейчас пишет боту: от этого зависят все настройки."""
+
+    async def __call__(self, handler, event, data):
+        user = getattr(event, 'from_user', None)
+        uid = int(getattr(user, 'id', 0) or 0)
+        token = ctx.current_uid.set(uid)
+        try:
+            return await handler(event, data)
+        finally:
+            ctx.current_uid.reset(token)
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
-    if not is_owner(message.from_user.id):
-        await message.answer(T.NOT_OWNER.format(uid=message.from_user.id))
+    uid = int(message.from_user.id)
+    store.ensure_user(uid, message.from_user.username or '',
+                      message.from_user.first_name or '')
+    if not (is_owner(uid) or access.can_publish(uid)):
+        text, markup = payflow.guest_screen()
+        sub = access.subscription(uid)
+        if sub['raw_status'] == access.STATUS_BLOCKED:
+            await message.answer(T.ACCESS_BLOCKED.format(contact=billing.esc(config.PAY_PHONE)))
+            return
+        if sub['until']:
+            text += '\n\nПодписка закончилась ' + access.until_text(
+                sub['until'], config.TZ_OFFSET) + ' — продлите, чтобы бот снова публиковал.'
+        await message.answer(text, disable_web_page_preview=True, reply_markup=markup)
         return
     settings = store.settings()
     if not settings.get('next_at'):
@@ -44,7 +70,55 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     hint = await diag.quick_hint(message.bot)
     if hint:
         text = hint + '\n\n' + text
+    if is_owner(uid):
+        text += ('\n\n👑 Вы владелец: подписчики и заявки — /admin')
     await message.answer(text, disable_web_page_preview=True, reply_markup=markup)
+
+
+@router.message(Command('sub', 'subscribe', 'pay', 'подписка'))
+async def cmd_sub(message: Message, state: FSMContext) -> None:
+    """Подписка: статус, цены, два способа оплаты."""
+    await state.clear()
+    uid = int(message.from_user.id)
+    store.ensure_user(uid, message.from_user.username or '',
+                      message.from_user.first_name or '')
+    if is_owner(uid):
+        await message.answer('У вас доступ владельца — подписка не нужна. '
+                             'Подписчики и заявки: /admin')
+        return
+    text = payflow.sub_text(uid)
+    await message.answer(text, disable_web_page_preview=True,
+                         reply_markup=kb_sub(access.can_publish(uid)))
+
+
+def kb_sub(active: bool):
+    from . import keyboards as kb
+    return kb.sub(active)
+
+
+@router.message(Command('admin', 'owner', 'админка'))
+async def cmd_admin(message: Message) -> None:
+    """Кабинет владельца: заявки, подписчики, выгрузка."""
+    if not is_owner(message.from_user.id):
+        await message.answer(T.NOT_OWNER_ADMIN)
+        return
+    stats = admin.owner_stats()
+    from . import keyboards as kb
+    await message.answer(admin.home_text(), disable_web_page_preview=True,
+                         reply_markup=kb.owner_main(stats['pending']))
+
+
+@router.message(Command('me', 'status', 'профиль'))
+async def cmd_me(message: Message) -> None:
+    """Короткая справка: кто я для бота и до какого числа доступ."""
+    uid = int(message.from_user.id)
+    sub = access.subscription(uid)
+    lines = [f'id: <code>{uid}</code>', f'Статус: {sub["title"]}']
+    if sub['until']:
+        lines.append('Доступ до: ' + access.until_text(sub['until'], config.TZ_OFFSET)
+                     + f' ({sub["days_left"]} дн.)')
+    lines.append(f'Оплачено всего: {(store.user(uid) or {}).get("paid_total", 0)} ₽')
+    await message.answer('\n'.join(lines))
 
 
 @router.message(Command('diag'))
@@ -55,16 +129,42 @@ async def cmd_diag(message: Message, bot: Bot) -> None:
     await message.answer(await diag.report(bot))
 
 
+@router.message(Command('ping'))
+async def cmd_ping(message: Message) -> None:
+    """Готовый адрес для cron-job.org — чтобы не собирать его руками."""
+    if not is_owner(message.from_user.id):
+        return
+    secret = config.cron_secret()
+    url = config.ping_url()
+    if not secret:
+        await message.answer(
+            'Ключ пинга не задан. Render → Environment → добавьте переменную '
+            '<code>CRON_SECRET</code> с любым словом (например '
+            '<code>ryasovcronpostbot</code>) и нажмите Save Changes.')
+        return
+    if not url:
+        await message.answer('Ключ есть, но сервис не знает свой публичный адрес — '
+                             'разверните на Render, там он определяется сам.')
+        return
+    await message.answer(
+        '<b>Адрес для пинга</b> (cron-job.org, интервал 10 минут):\n\n'
+        f'<code>{url}</code>\n\n'
+        'Скопируйте целиком, вместе с <code>/cron?key=</code>. Если сервис ответит '
+        '«нет ключа» — значит в переменной CRON_SECRET другое значение, чем здесь.')
+
+
 @router.message(Command('help'))
 async def cmd_help(message: Message) -> None:
-    if not is_owner(message.from_user.id):
+    if not (is_owner(message.from_user.id) or access.can_publish(message.from_user.id)):
+        await message.answer(T.GUEST_HELLO.format(stars=config.SUB_STARS,
+                                                 rub=config.SUB_RUB))
         return
     await message.answer(T.HELP, reply_markup=None)
 
 
 @router.message(Command('next'))
 async def cmd_next(message: Message) -> None:
-    if not is_owner(message.from_user.id):
+    if not (is_owner(message.from_user.id) or access.can_publish(message.from_user.id)):
         return
     settings = store.settings()
     rubric = schedule.describe(settings)
@@ -78,7 +178,7 @@ async def cmd_next(message: Message) -> None:
 
 @router.message(Command('pause'))
 async def cmd_pause(message: Message) -> None:
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     store.set_value('paused', '1')
     store.log('пауза', 'командой /pause')
@@ -87,7 +187,7 @@ async def cmd_pause(message: Message) -> None:
 
 @router.message(Command('resume'))
 async def cmd_resume(message: Message) -> None:
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     store.set_value('paused', '0')
     settings = store.settings()
@@ -97,7 +197,7 @@ async def cmd_resume(message: Message) -> None:
 
 @router.message(Command('stats'))
 async def cmd_stats(message: Message) -> None:
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     await message.answer(panel.stats_screen())
 
@@ -105,7 +205,7 @@ async def cmd_stats(message: Message) -> None:
 @router.message(Command('now'))
 async def cmd_now(message: Message, bot: Bot) -> None:
     """Сгенерировать и опубликовать прямо сейчас, не дожидаясь слота."""
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     await message.answer(T.GENERATING)
     result = await flow.make_post(status='sample')
@@ -126,7 +226,7 @@ async def cmd_now(message: Message, bot: Bot) -> None:
 @router.message(Command('test'))
 async def cmd_test(message: Message) -> None:
     """Показать пример поста, ничего не публикуя."""
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     await message.answer(T.GENERATING)
     result = await flow.make_post(status='sample')
@@ -141,7 +241,7 @@ async def cmd_test(message: Message) -> None:
 
 @router.message(Command('schedule'))
 async def cmd_schedule(message: Message) -> None:
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     parts = (message.text or '').split(maxsplit=1)
     if len(parts) < 2:
@@ -153,7 +253,7 @@ async def cmd_schedule(message: Message) -> None:
 
 @router.message(Command('channel'))
 async def cmd_channel(message: Message, bot: Bot) -> None:
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     parts = (message.text or '').split(maxsplit=1)
     if len(parts) < 2:
@@ -165,7 +265,7 @@ async def cmd_channel(message: Message, bot: Bot) -> None:
 
 @router.message(Command('topic'))
 async def cmd_topic(message: Message) -> None:
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     parts = (message.text or '').split(maxsplit=1)
     if len(parts) < 2:
@@ -177,7 +277,7 @@ async def cmd_topic(message: Message) -> None:
 
 @router.message(Command('backup'))
 async def cmd_backup(message: Message) -> None:
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     snapshot = store.dump_all()
     payload = {'app': 'shtab-autopost', 'version': 1,
@@ -195,7 +295,7 @@ async def cmd_backup(message: Message) -> None:
 
 @router.message(Command('restore'))
 async def cmd_restore(message: Message, state: FSMContext) -> None:
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     await state.set_state(RestoreState.waiting)
     await message.answer(T.RESTORE_PROMPT)
@@ -203,7 +303,7 @@ async def cmd_restore(message: Message, state: FSMContext) -> None:
 
 @router.message(RestoreState.waiting, F.document)
 async def restore_file(message: Message, state: FSMContext) -> None:
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     try:
         file = await message.bot.get_file(message.document.file_id)
@@ -228,7 +328,7 @@ async def restore_wait(message: Message) -> None:
 @router.message(F.text & ~F.text.startswith('/'))
 async def plain_text(message: Message) -> None:
     """Текст вне панели — не молчим, а показываем, что делать."""
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     await message.answer('Чтобы изменить настройку, откройте панель — /start.\n'
                          'Панель: «Что писать», «Как писать», «Ритм», «Жанры», «ИИ».')
@@ -236,7 +336,7 @@ async def plain_text(message: Message) -> None:
 
 @router.message(F.text.startswith('/'))
 async def unknown(message: Message) -> None:
-    if not is_owner(message.from_user.id):
+    if not panel.allowed(message.from_user.id):
         return
     await message.answer(T.UNKNOWN)
 
@@ -244,17 +344,54 @@ async def unknown(message: Message) -> None:
 # ─── тикер
 
 async def tick(bot: Bot) -> dict:
-    """Один шаг: старые черновики, затем расписание."""
+    """Один шаг: черновики и расписание — для каждого канала с активной подпиской."""
+    done, results = [], []
     try:
-        await flow.autopublish_old_drafts(bot)
-        result = await flow.run_slot(bot)
-        return result
+        access.sweep_expired()
+        await remind_expiring(bot)
+        for uid in store.active_uids():
+            if not access.can_publish(uid):
+                continue
+            try:
+                await flow.autopublish_old_drafts(bot, uid)
+                result = await flow.run_slot(bot, uid)
+            except Exception as e:  # noqa: BLE001
+                log.warning('тикер споткнулся у %s: %s', uid, e)
+                store.log('сбой тикера', str(e)[:160], uid=uid)
+                continue
+            results.append({'uid': uid, **result})
+            if result.get('done'):
+                done.append(uid)
+        return {'done': bool(done), 'uids': done, 'results': results,
+                'why': '' if done else 'слотов не было'}
     except Exception as e:  # noqa: BLE001
         log.warning('тикер споткнулся: %s', e)
         store.log('сбой тикера', str(e)[:160])
         return {'done': False, 'why': str(e)[:160]}
 
 
+async def remind_expiring(bot: Bot, days: int = 3) -> int:
+    """Раз в сутки — предупредить тех, у кого подписка на исходе."""
+    today = dt.datetime.utcnow().date().isoformat()
+    if store.get('remind_date', '', uid=config.ADMIN_CHAT_ID or 0) == today:
+        return 0
+    store.set_value('remind_date', today, uid=config.ADMIN_CHAT_ID or 0)
+    sent = 0
+    for row in access.expiring(days):
+        uid = int(row['uid'])
+        sub = access.subscription(uid)
+        with contextlib.suppress(Exception):
+            await bot.send_message(uid, T.ACCESS_REMIND.format(
+                days=row['days_left'], until=access.until_text(sub['until'],
+                                                               config.TZ_OFFSET)))
+            sent += 1
+    return sent
+
+
 def install(dp) -> None:
+    dp.message.middleware(ContextMiddleware())
+    dp.callback_query.middleware(ContextMiddleware())
     dp.include_router(panel.router)
+    dp.include_router(payflow.router)
+    dp.include_router(admin.router)
     dp.include_router(router)

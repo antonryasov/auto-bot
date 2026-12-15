@@ -559,10 +559,12 @@ async def main() -> int:
     text = (await feed(message_update('просто текст'))).texts()
     check('текст вне панели получает подсказку', 'панель' in text.lower(), text[:120])
 
-    # ═══ 16. чужой не управляет ботом
+    # ═══ 16. чужой видит подписку, но не управляет ботом
     session.clear()
     text = (await feed(message_update('/start', user=STRANGER))).texts()
-    check('чужому показываем его id и ничего не даём', '999' in text, text[:160])
+    check('чужому показываем подписку и цены', 'Подписка' in text or '5 ⭐' in text,
+          text[:200])
+    check('чужому не показываем его панель', 'Ритм:' not in text, text[:200])
     session.clear()
     await feed(callback_update('p:set:per_day|9', user=STRANGER))
     check('чужой не может менять настройки кнопкой', store.settings()['per_day'] == 4,
@@ -599,6 +601,23 @@ async def main() -> int:
              for row in markup.inline_keyboard for b in row if not b.callback_data]
     check('у каждой кнопки есть действие', not empty, str(empty)[:160])
 
+
+    # ═══ 19.5 команда /ping со готовым адресом
+    config.CRON_SECRET = 'ryasovcronpostbot'
+    config.PUBLIC_URL = 'https://shtab-autopost.onrender.com'
+    session.clear()
+    text = (await feed(message_update('/ping'))).texts()
+    check('/ping присылает готовый адрес',
+          'shtab-autopost.onrender.com/cron?key=ryasovcronpostbot' in text, text[:300])
+    check('/ping предупреждает, что копировать целиком',
+          '/cron?key=' in text, text[:300])
+    config.CRON_SECRET = ''
+    session.clear()
+    text = (await feed(message_update('/ping'))).texts()
+    check('/ping без ключа объясняет, что добавить',
+          'CRON_SECRET' in text and 'Environment' in text, text[:300])
+    config.CRON_SECRET = 'cron-123'
+    config.PUBLIC_URL = ''
 
     # ═══ 20. диагностика «почему бот молчит»
     from app import diag

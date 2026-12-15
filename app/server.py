@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
+import hashlib
+import hmac
 import html
 import json
 import logging
@@ -19,6 +21,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import Update
 from aiohttp import web
+from urllib.parse import unquote
 
 from . import config, flow, handlers, menu, persist, schedule, store
 
@@ -149,7 +152,14 @@ async def index(request: web.Request) -> web.Response:
             + (f' · вебхук {html.escape(WEBHOOK_STATE["url"])}'
                if WEBHOOK_STATE['url'] else '') + '</p>'
             f'<p>Ошибка установки: {html.escape(WEBHOOK_STATE["set_error"] or "нет")}</p>'
-            f'<p>Ошибка Telegram: {html.escape(WEBHOOK_STATE["tg_error"] or "нет")}</p>')
+            f'<p>Ошибка Telegram: {html.escape(WEBHOOK_STATE["tg_error"] or "нет")}</p>'
+            '<hr><p><b>Адреса сервиса</b><br>'
+            '<code>/health</code> — техническое состояние<br>'
+            '<code>/cron?key=КЛЮЧ</code> — пинг «не спать» (ключ — это CRON_SECRET)<br>'
+            '<code>/webhook</code> — приём обновлений Telegram</p>'
+            + ('<p>Пинг для cron-job.org:<br>'
+               f'<code>{html.escape(config.PUBLIC_URL)}/cron?key=ВСТАВЬТЕ_CRON_SECRET</code></p>'
+               if config.PUBLIC_URL else ''))
     return web.Response(text=body, content_type='text/html')
 
 
@@ -169,18 +179,63 @@ async def health(request: web.Request) -> web.Response:
         'transport': webhook_state(),
         'groq': {'key': bool(config.GROQ_API_KEY),
                  'model': settings['model'] or config.GROQ_MODEL},
+        'cron': {'set': bool(config.cron_secret()),
+                 'length': len(config.cron_secret()),
+                 'url_ready': bool(config.ping_url())},
+        'subscription': subscription_state(),
     })
+
+
+def subscription_state() -> dict:
+    """Сколько людей пользуются ботом и сколько заявок ждут проверки."""
+    from . import access
+    try:
+        rows = store.users(limit=1000)
+        active = sum(1 for row in rows if access.subscription(int(row['uid']))['active'])
+        return {'users': len(rows), 'active': active,
+                'pending_orders': store.count_orders('pending'),
+                'price_stars': config.SUB_STARS, 'price_rub': config.SUB_RUB,
+                'days': config.SUB_DAYS}
+    except Exception as e:  # noqa: BLE001
+        return {'error': str(e)[:120]}
+
+
+def _clean_key(value: str) -> str:
+    """Привести ключ из адреса к сравнимому виду: %-кодировка, пробелы, кавычки."""
+    return unquote(str(value or '')).strip().strip('"').strip("'").strip()
 
 
 async def cron(request: web.Request) -> web.Response:
     """Пинг «не спать» + шанс догнать пропущенный слот."""
-    key = request.query.get('key', '')
-    if config.CRON_SECRET and key != config.CRON_SECRET:
-        return web.json_response({'ok': False, 'error': 'нет ключа'}, status=403)
+    expected = config.cron_secret()
+    given = ''
+    for name in ('key', 'secret', 'token'):
+        if name in request.query:
+            given = _clean_key(request.query.get(name, ''))
+            break
+    if expected and not hmac.compare_digest(given.encode(), expected.encode()):
+        hint = ('ключ из адреса не совпал с переменной CRON_SECRET. Откройте Render → '
+                'Environment → CRON_SECRET и скопируйте значение целиком. Готовый адрес '
+                'присылает бот по команде /ping')
+        if not given:
+            hint = ('в адресе нет ключа. Нужен вид /cron?key=ВАШ_CRON_SECRET — '
+                    'готовый адрес присылает бот по команде /ping')
+        return web.json_response({'ok': False, 'error': 'нет ключа', 'hint': hint,
+                                  'key_expected_length': len(expected),
+                                  'key_given_length': len(given)}, status=403)
     bot: Bot = request.app['bot']
     result = await handlers.tick(bot)
     return web.json_response({'ok': True, 'tick': jsonable(result),
                               'stats': store.stats()})
+
+
+async def forgot_cron(request: web.Request) -> web.Response:
+    """Типичная опечатка в адресе пинга: /key=... вместо /cron?key=...
+
+    Не отдаём 404, а переводим на правильный адрес — иначе человек правит URL наугад.
+    """
+    tail = request.match_info.get('tail', '')
+    raise web.HTTPMovedPermanently(location=f'/cron?key={tail}')
 
 
 async def webhook(request: web.Request) -> web.Response:
@@ -269,6 +324,9 @@ async def on_startup(app: web.Application) -> None:
     app['poller'] = None
     app['poll_state'] = {'stop': False}
     app['healer'] = asyncio.create_task(healer(bot, app))
+    if not config.cron_secret():
+        log.warning('CRON_SECRET не задан — адрес /cron открыт для всех. Для пинга '
+                    'из cron-job.org добавьте переменную CRON_SECRET в Render')
     await set_transport(bot, app)
     await refresh_webhook(bot)
 
@@ -311,6 +369,7 @@ def build_app() -> web.Application:
     app.router.add_get('/', index)
     app.router.add_get('/health', health)
     app.router.add_get('/cron', cron)
+    app.router.add_get('/key={tail}', forgot_cron)
     app.router.add_post('/webhook', webhook)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)

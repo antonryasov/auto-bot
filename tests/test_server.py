@@ -80,10 +80,54 @@ async def main() -> int:
 
         resp = await client.get('/cron', params={'key': 'не тот'})
         check('/cron без ключа отклонён', resp.status == 403, str(resp.status))
+        resp = await client.get('/cron', params={'key': 'чужой'})
+        payload = await resp.json()
+        check('неверный ключ даёт 403 с подсказкой',
+              resp.status == 403 and 'CRON_SECRET' in payload.get('hint', ''),
+              str(payload)[:200])
+        check('подсказка называет длину ожидаемого ключа',
+              payload.get('key_expected_length') == len('cron-123'), str(payload)[:200])
+
+        resp = await client.get('/cron', params={'key': ' "cron-123" '})
+        check('лишние кавычки и пробелы в ключе прощаются', resp.status == 200,
+              str(resp.status))
+
+        resp = await client.get('/cron', params={'secret': 'cron-123'})
+        check('ключ можно прислать параметром secret', resp.status == 200, str(resp.status))
+
+        resp = await client.get('/cron')
+        payload = await resp.json()
+        check('без ключа в адресе подсказка про ?key=', '?key=' in payload.get('hint', ''),
+              str(payload)[:200])
+
+        check('/health рассказывает про ключ пинга',
+              data['cron']['set'] is True and data['cron']['length'] == len('cron-123'),
+              str(data['cron']))
+
+        sub = data['subscription']
+        check('/health показывает цены подписки',
+              sub['price_stars'] == 5 and sub['price_rub'] == 99, str(sub))
+        check('/health считает подписчиков и заявки',
+              'users' in sub and 'active' in sub and 'pending_orders' in sub, str(sub))
+
         resp = await client.get('/cron', params={'key': 'cron-123'})
         payload = await resp.json()
         check('/cron с ключом работает', resp.status == 200, str(resp)[:160])
         check('/cron возвращает результат шага', 'tick' in payload, str(payload)[:200])
+        check('/cron проходит по всем каналам', 'uids' in payload['tick'],
+              str(payload['tick'])[:200])
+
+        resp = await client.get('/key=secret-123', allow_redirects=False)
+        check('опечатка /key=... переадресуется на /cron?key=...',
+              resp.status in (301, 302, 307, 308) and 'cron?key=secret-123' in
+              resp.headers.get('Location', ''), f"{resp.status} {resp.headers.get('Location')}")
+
+        body = await (await client.get('/')).text()
+        check('на главной написано, как собрать адрес пинга', '/cron?key=' in body,
+              body[-260:])
+
+        resp = await client.get('/чепуха')
+        check('неизвестный адрес всё-таки 404', resp.status == 404, str(resp.status))
 
         resp = await client.post('/webhook', json={'update_id': 1})
         check('вебхук без секрета отклонён', resp.status == 403, str(resp.status))
@@ -104,6 +148,30 @@ async def main() -> int:
         # слот наступил — тикер через /cron публикует пост
         session.clear()
         store.set_value('next_at', (dt.datetime.utcnow() - dt.timedelta(minutes=1)).isoformat())
+        resp = await client.get('/cron', params={'key': 'чужой'})
+        payload = await resp.json()
+        check('неверный ключ даёт 403 с подсказкой',
+              resp.status == 403 and 'CRON_SECRET' in payload.get('hint', ''),
+              str(payload)[:200])
+        check('подсказка называет длину ожидаемого ключа',
+              payload.get('key_expected_length') == len('cron-123'), str(payload)[:200])
+
+        resp = await client.get('/cron', params={'key': ' "cron-123" '})
+        check('лишние кавычки и пробелы в ключе прощаются', resp.status == 200,
+              str(resp.status))
+
+        resp = await client.get('/cron', params={'secret': 'cron-123'})
+        check('ключ можно прислать параметром secret', resp.status == 200, str(resp.status))
+
+        resp = await client.get('/cron')
+        payload = await resp.json()
+        check('без ключа в адресе подсказка про ?key=', '?key=' in payload.get('hint', ''),
+              str(payload)[:200])
+
+        check('/health рассказывает про ключ пинга',
+              data['cron']['set'] is True and data['cron']['length'] == len('cron-123'),
+              str(data['cron']))
+
         resp = await client.get('/cron', params={'key': 'cron-123'})
         payload = await resp.json()
         check('наступивший слот публикует пост в канал', len(session.channel_posts) == 1,

@@ -37,6 +37,23 @@ def webhook_secret() -> str:
     return clean
 
 
+def cron_secret() -> str:
+    """Ключ пинга в том виде, в котором его ждём в адресе.
+
+    Срезаем пробелы и случайные кавычки: их легко притащить копированием из Render,
+    а потом полчаса ловить 403.
+    """
+    return (CRON_SECRET or '').strip().strip('"').strip("'").strip()
+
+
+def ping_url() -> str:
+    """Готовый адрес для cron-job.org (пустая строка, если собрать нечего)."""
+    secret = cron_secret()
+    if not PUBLIC_URL or not secret:
+        return ''
+    return f'{PUBLIC_URL}/cron?key={secret}'
+
+
 def secret_was_cleaned() -> bool:
     return bool(WEBHOOK_SECRET) and webhook_secret() != WEBHOOK_SECRET
 
@@ -66,10 +83,19 @@ DEFAULT_PER_DAY = int(os.environ.get('POSTS_PER_DAY', '3') or 3)
 DEFAULT_FROM = (os.environ.get('POSTS_FROM') or '10:00').strip()
 DEFAULT_TO = (os.environ.get('POSTS_TO') or '22:00').strip()
 
-DRAFT_WAIT_MIN = int(os.environ.get('DRAFT_WAIT_MIN', '45') or 45)   # ждём решения по черновику
+DRAFT_WAIT_MIN = int(os.environ.get('DRAFT_WAIT_MIN', '45') or 45)
+
+# ─── подписка: цены и реквизиты (меняются переменными, без правки кода)
+SUB_STARS = int(os.environ.get('SUB_STARS', '5') or 5)          # звёзд в месяц
+SUB_RUB = int(os.environ.get('SUB_RUB', '99') or 99)            # рублей в месяц
+SUB_DAYS = int(os.environ.get('SUB_DAYS', '30') or 30)          # длина периода
+PAY_PHONE = (os.environ.get('PAY_PHONE') or '+79035582231').strip()
+PAY_NAME = (os.environ.get('PAY_NAME') or 'Антон Сергеевич Р').strip()
+PAY_BANK = (os.environ.get('PAY_BANK') or '').strip()           # необязательно
+SUPPORT_CONTACT = (os.environ.get('SUPPORT_CONTACT') or '').strip()   # ждём решения по черновику
 TICK_SECONDS = int(os.environ.get('TICK_SECONDS', '30') or 30)
 
-BUILD = 'v1.2 · 2026-12-15 · Автопостинг: вебхук или опрос, диагностика, чистка секрета'
+BUILD = 'v2.0 · 2026-12-15 · Автопостинг: подписки, оплата звёздами и по чеку, кабинет владельца'
 
 
 def is_owner(user_id: int) -> bool:

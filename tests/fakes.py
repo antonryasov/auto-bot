@@ -204,4 +204,42 @@ def callback_update(data: str, user=OWNER) -> 'Update':
     from aiogram.types import CallbackQuery, Update
     return Update(update_id=1, callback_query=CallbackQuery(
         id='1', from_user=user, chat_instance='x', data=data,
-        message=Message(message_id=1, date=dt.datetime.now(), chat=PRIVATE, text='панель')))
+        message=Message(message_id=1, date=dt.datetime.now(), chat=Chat(id=user.id, type='private'), text='панель')))
+
+
+def photo_update(user=OWNER, caption: str = '', file_id: str = 'PHOTO1',
+                 message_id: int = 7):
+    from aiogram.types import PhotoSize, Update
+    return Update(update_id=message_id, message=Message(
+        message_id=message_id, date=dt.datetime.now(), chat=Chat(id=user.id, type='private'),
+        from_user=user, caption=caption,
+        photo=[PhotoSize(file_id=file_id, file_unique_id='u' + file_id, width=800,
+                         height=600)]))
+
+
+def document_update(user=OWNER, caption: str = '', file_id: str = 'DOC1',
+                    message_id: int = 8, name: str = 'чек.pdf'):
+    from aiogram.types import Document, Update
+    return Update(update_id=message_id, message=Message(
+        message_id=message_id, date=dt.datetime.now(), chat=Chat(id=user.id, type='private'),
+        from_user=user, caption=caption,
+        document=Document(file_id=file_id, file_unique_id='u' + file_id, file_name=name)))
+
+
+def payment_update(user=OWNER, amount: int = 5, charge: str = 'CHG1',
+                   payload: str = 'sub:30', message_id: int = 9):
+    from aiogram.types import SuccessfulPayment, Update
+    payment = SuccessfulPayment(currency='XTR', total_amount=amount,
+                               invoice_payload=payload,
+                               telegram_payment_charge_id=charge,
+                               provider_payment_charge_id='prov-' + charge)
+    return Update(update_id=message_id, message=Message(
+        message_id=message_id, date=dt.datetime.now(), chat=Chat(id=user.id, type='private'),
+        from_user=user, successful_payment=payment))
+
+
+def precheckout_update(user=OWNER, amount: int = 5, payload: str = 'sub:30'):
+    from aiogram.types import PreCheckoutQuery, Update
+    query = PreCheckoutQuery(id='pc1', from_user=user, currency='XTR', total_amount=amount,
+                             invoice_payload=payload)
+    return Update(update_id=10, pre_checkout_query=query)

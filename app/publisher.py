@@ -36,7 +36,7 @@ def explain(error: Exception) -> str:
 
 async def publish(bot: Bot, post: Dict) -> Tuple[bool, int, str]:
     """Опубликовать пост. Возвращает (успех, id сообщения, причина отказа)."""
-    channel = store.settings()['channel']
+    channel = store.settings(int(post.get('uid') or 0) or None)['channel']
     if not channel:
         return False, 0, 'канал не указан — откройте панель и пришлите @имя канала'
     kind = post.get('kind') or 'text'
